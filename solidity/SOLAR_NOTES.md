@@ -31,28 +31,28 @@ Compile time, clean `forge build --force` of the whole project, 9 runs
 interleaved, 4 vCPUs shared with other jobs (load average 34 to 49):
 solc median 7.28 s (min 5.67 s), Solar median 1.91 s (min 1.35 s).
 
-Runtime bytecode size: SLHDSAVerifier 17,797 bytes with solc, 14,956 with
-Solar (before the SHA-512 rounds were unrolled: 6,446 and 5,117);
-ReferenceHarness 11,593 and 9,199.
+Runtime bytecode size: SLHDSAVerifier 19,479 bytes with solc, 19,161 with
+Solar (before the SHA-512 rounds were unrolled: 6,446 and 5,117; with
+packed-state rounds: 17,797 and 14,956); ReferenceHarness 11,952 and 9,199.
 
 Gas of verify (median over the fixtures, same source):
 
 | Set | solc | Solar | change |
 |---|---|---|---|
-| SHA2-128s | 675,926 | 645,514 | -4.5% |
-| SHA2-128f | 1,964,950 | 1,881,584 | -4.2% |
-| SHA2-192s | 19,050,664 | 16,223,796 | -14.8% |
-| SHA2-192f | 29,529,804 | 25,291,474 | -14.4% |
-| SHA2-256s | 26,491,872 | 22,568,014 | -14.8% |
-| SHA2-256f | 36,331,466 | 31,048,838 | -14.5% |
+| SHA2-128s | 675,926 | 646,280 | -4.4% |
+| SHA2-128f | 1,964,950 | 1,882,347 | -4.2% |
+| SHA2-192s | 13,767,672 | 11,636,981 | -15.5% |
+| SHA2-192f | 21,716,648 | 18,507,555 | -14.8% |
+| SHA2-256s | 19,165,286 | 16,206,616 | -15.4% |
+| SHA2-256f | 26,544,226 | 22,550,696 | -15.0% |
 | reference SHA2-128s | 24,366,653 | 6,369,465 | -73.9% |
 | Yul Keccak-f[1600] | 111,651 | 97,385 | -12.8% |
 
 The optimised verifier is almost all inline assembly, and Solar still saves
 4% on the SHA-256 sets and 15% on the SHA-512 ones (its stack scheduling of
 the unrolled rounds); the plain-Solidity reference is four times cheaper.
-Under Solar SHA2-192s fits the 16,777,216 per-transaction gas cap of
-EIP-7825, which it does not with solc.
+Both solc and Solar now keep SHA2-192s under the 16,777,216 per-transaction
+gas cap of EIP-7825, and Solar fits SHA2-256s under it as well.
 
 Diagnostics: Solar reports the same state-mutability warnings (2018) as solc,
 in its own format.

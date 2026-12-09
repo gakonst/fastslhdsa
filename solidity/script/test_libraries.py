@@ -39,7 +39,7 @@ def profiled(source):
 
 
 def sha512_library(source):
-    names = ["sha512Block", "sha512Rounds", "addLanes", "sha512Message"]
+    names = ["sha512Block", "sha512Rounds", "sha512Message"]
     functions = []
     for name in names:
         start = source.index(f"            function {name}(")
@@ -54,7 +54,7 @@ def sha512_library(source):
 /// SHA-512 as SLHDSACore computes it, for differential tests.
 library Sha512Yul {{
     uint256 private constant SCHEDULE = {constants["SCHEDULE"]};
-    uint256 private constant SCRATCH_BYTES = {int(constants["SCHEDULE"]) + 2560};
+    uint256 private constant SCRATCH_BYTES = {int(constants["SCHEDULE"]) + 512};
 
     function hash(bytes memory message) internal pure returns (bytes memory digest) {{
         digest = new bytes(64);

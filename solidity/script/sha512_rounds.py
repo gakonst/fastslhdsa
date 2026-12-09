@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Writes the body of sha512Rounds in src/SLHDSACore.sol between its
 "generated: sha512 rounds" markers: the 80 SHA-512 rounds unrolled with the
-round constants as literals (script/sha512_constants.py computes them).
+eight state lanes kept unpacked in Yul variables rotated at generation time,
+four 32-byte block loads for W[0..15], a 16-word circular schedule expanded
+inline for W[16..79], and literal round constants (script/sha512_constants.py).
 Usage: script/sha512_rounds.py [--check] from solidity/."""
 import pathlib
 import sys
@@ -13,40 +15,131 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CORE = ROOT / "src" / "SLHDSACore.sol"
 BEGIN = "// generated: sha512 rounds (script/sha512_rounds.py)"
 END = "// end generated: sha512 rounds"
-INDENT = " " * 16
+BASE_INDENT = " " * 16
+MASK = "0xffffffffffffffff"
+VARS = ["abcd0", "abcd", "s2", "s3", "efgh0", "efgh", "s6", "s7"]
 
 
-def round_lines(t):
+def fmt_add_t1(indent, h, ch_expr, sigma1_expr, k_lit):
+    one = f"{indent}{h} := add(add({h}, {ch_expr}), add({sigma1_expr}, add({k_lit}, wt)))"
+    if len(one) <= 120:
+        return [one]
     return [
-        "{",
-        "    let e := shr(192, efgh)",
-        "    let ee := or(e, shl(64, e))",
-        "    let g := shr(192, shl(128, efgh))",
-        "    let bigSigma1 := xor(xor(shr(14, ee), shr(18, ee)), shr(41, ee))",
-        "    let choose := xor(g, and(e, xor(shr(192, shl(64, efgh)), g)))",
-        f"    let t1 := add(add(add(efgh, bigSigma1), choose), add(0x{K[t]:016x}, mload(add(w, {32 * t}))))",
-        "    let a := shr(192, abcd)",
-        "    let aa := or(a, shl(64, a))",
-        "    let b := shr(192, shl(64, abcd))",
-        "    let bigSigma0 := xor(xor(shr(28, aa), shr(34, aa)), shr(39, aa))",
-        "    let t2 := add(bigSigma0, or(and(a, b), and(shr(192, shl(128, abcd)), or(a, b))))",
-        "    efgh := or(shl(192, add(abcd, t1)), shr(64, efgh))",
-        "    abcd := or(shl(192, add(t1, t2)), shr(64, abcd))",
-        "}",
+        f"{indent}{h} := add(",
+        f"{indent}    add({h}, {ch_expr}),",
+        f"{indent}    add({sigma1_expr}, add({k_lit}, wt))",
+        f"{indent})",
     ]
 
 
+def fmt_update_h(indent, h, sigma0_expr, maj_expr, masked):
+    inner = f"add(add({h}, {sigma0_expr}), {maj_expr})"
+    one = f"{indent}{h} := and({inner}, {MASK})" if masked else f"{indent}{h} := {inner}"
+    if len(one) <= 120:
+        return [one]
+    add_one = f"add({h}, {sigma0_expr})"
+    if not masked:
+        return [
+            f"{indent}{h} := add(",
+            f"{indent}    {add_one},",
+            f"{indent}    {maj_expr}",
+            f"{indent})",
+        ]
+    return [
+        f"{indent}{h} := and(",
+        f"{indent}    add(",
+        f"{indent}        {add_one},",
+        f"{indent}        {maj_expr}",
+        f"{indent}    ),",
+        f"{indent}    {MASK}",
+        f"{indent})",
+    ]
+
+
+def round_lines(t, indent, wt_lines):
+    a, b, c, d, e, f, g, h = (VARS[(i - t) % 8] for i in range(8))
+    lines = [f"{indent}{{"]
+    inner = indent + "    "
+    lines += [f"{inner}{line}" for line in wt_lines]
+    lines.append(f"{inner}let ee := or({e}, shl(64, {e}))")
+    ch_expr = f"xor({g}, and({e}, xor({f}, {g})))"
+    sigma1_expr = "shr(14, xor(ee, shr(4, xor(ee, shr(23, ee)))))"
+    lines += fmt_add_t1(inner, h, ch_expr, sigma1_expr, f"0x{K[t]:016x}")
+    lines.append(f"{indent}}}")
+    if t < 79:
+        lines.append(f"{indent}{d} := and(add({d}, {h}), {MASK})")
+    else:
+        lines.append(f"{indent}{d} := add({d}, {h})")
+    lines.append(f"{indent}{{")
+    lines.append(f"{inner}let aa := or({a}, shl(64, {a}))")
+    sigma0_expr = "shr(28, xor(aa, shr(6, xor(aa, shr(5, aa)))))"
+    maj_expr = f"or(and({a}, {b}), and({c}, or({a}, {b})))"
+    lines += fmt_update_h(inner, h, sigma0_expr, maj_expr, t < 79)
+    lines.append(f"{indent}}}")
+    return lines
+
+
 def generated():
-    lines = [BEGIN, "abcd := abcd0", "efgh := efgh0"]
-    for t in range(80):
-        lines += round_lines(t)
+    lines = [
+        BEGIN,
+        f"let s3 := and(abcd0, {MASK})",
+        "let s2 := shr(192, shl(128, abcd0))",
+        "abcd := shr(192, shl(64, abcd0))",
+        "abcd0 := shr(192, abcd0)",
+        f"let s7 := and(efgh0, {MASK})",
+        "let s6 := shr(192, shl(128, efgh0))",
+        "efgh := shr(192, shl(64, efgh0))",
+        "efgh0 := shr(192, efgh0)",
+    ]
+    for grp in range(4):
+        lines.append("{")
+        lines.append(f"    let blk := mload(add(blockPtr, {32 * grp}))")
+        for j in range(4):
+            t = 4 * grp + j
+            if j == 0:
+                wt_expr = "shr(192, blk)"
+            elif j == 1:
+                wt_expr = "shr(192, shl(64, blk))"
+            elif j == 2:
+                wt_expr = "shr(192, shl(128, blk))"
+            else:
+                wt_expr = f"and(blk, {MASK})"
+            wt_lines = [f"let wt := {wt_expr}", f"mstore(add(w, {32 * t}), wt)"]
+            lines.append("    {")
+            lines += round_lines(t, "        ", wt_lines)
+            lines.append("    }")
+        lines.append("}")
+    for t in range(16, 80):
+        p_off = 32 * (t % 16)
+        o2 = 32 * ((t - 2) % 16)
+        o7 = 32 * ((t - 7) % 16)
+        o15 = 32 * ((t - 15) % 16)
+        wt_lines = [
+            f"let x := mload(add(w, {o2}))",
+            "let xx := or(x, shl(64, x))",
+            f"let s1 := add(xor(shr(6, x), shr(19, xor(xx, shr(42, xx)))), mload(add(w, {o7})))",
+            f"let y := mload(add(w, {o15}))",
+            "let yy := or(y, shl(64, y))",
+            "let s0 := xor(shr(7, y), shr(1, xor(yy, shr(7, yy))))",
+            f"let p := add(w, {p_off})",
+        ]
+        if t < 78:
+            wt_lines.append(f"let wt := and(add(s1, add(s0, mload(p))), {MASK})")
+            wt_lines.append("mstore(p, wt)")
+        else:
+            wt_lines.append("let wt := add(s1, add(s0, mload(p)))")
+        lines.append("{")
+        lines += round_lines(t, "    ", wt_lines)
+        lines.append("}")
+    lines.append("abcd := or(or(shl(192, abcd0), shl(128, abcd)), or(shl(64, s2), s3))")
+    lines.append("efgh := or(or(shl(192, efgh0), shl(128, efgh)), or(shl(64, s6), s7))")
     lines.append(END)
-    return "\n".join(INDENT + line for line in lines)
+    return "\n".join(BASE_INDENT + line for line in lines)
 
 
 def main():
     source = CORE.read_text()
-    start = source.index(INDENT + BEGIN)
+    start = source.index(BASE_INDENT + BEGIN)
     end = source.index(END, start) + len(END)
     updated = source[:start] + generated() + source[end:]
     if "--check" in sys.argv:
