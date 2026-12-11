@@ -700,7 +700,11 @@ pub fn Trees(comptime p: Params, comptime E: type) type {
                         words[lane] = .{ w0, sk_tail[0] | Vector{ idx >> half_bits, (idx & 0xffff) << half_bits, 0, 0 }, sk_tail[1], sk_tail[2] };
                     }
                     var states: [lanes]arch.Packed = undefined;
-                    arch.compressStreamsAfterQuad0UniformAllValid(lanes, midstate, q0, &words, &states, valid);
+                    if (comptime !has_high and @hasDecl(arch, "compressStreamsAfterQuad0UniformAllLowValid")) {
+                        arch.compressStreamsAfterQuad0UniformAllLowValid(lanes, midstate, q0, &words, &states, valid);
+                    } else {
+                        arch.compressStreamsAfterQuad0UniformAllValid(lanes, midstate, q0, &words, &states, valid);
+                    }
                     for (0..valid) |lane| {
                         var bytes: [n]u8 = undefined;
                         P.writeDigestBytes(P.digestLow(states[lane]), if (has_high) P.digestHigh(states[lane]) else @splat(0), &bytes);
@@ -927,7 +931,11 @@ pub fn Trees(comptime p: Params, comptime E: type) type {
                                 words[lane] = P.hBlockWords256(self.w0, height_hi | (tree_idx >> half_bits), nodes[2 * p_idx], nodes[2 * p_idx + 1], (tree_idx & 0xffff) << half_bits);
                             }
                             var states: [lanes]E.arch.Packed = undefined;
-                            E.arch.compressStreamsAfterQuad0UniformAllValid(lanes, self.midstate, self.prefix_state, &words, &states, valid);
+                            if (comptime @hasDecl(E.arch, "compressStreamsAfterQuad0UniformAllLowValid")) {
+                                E.arch.compressStreamsAfterQuad0UniformAllLowValid(lanes, self.midstate, self.prefix_state, &words, &states, valid);
+                            } else {
+                                E.arch.compressStreamsAfterQuad0UniformAllValid(lanes, self.midstate, self.prefix_state, &words, &states, valid);
+                            }
                             for (0..valid) |lane| {
                                 nodes[base + lane] = P.digestLow(states[lane]);
                             }
