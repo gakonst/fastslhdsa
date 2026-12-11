@@ -101,58 +101,173 @@ pub fn Trees(comptime p: Params, comptime lane_count: usize) type {
             assert(step == start + steps);
         }
 
+        fn runTripleChain(
+            seed_pair: *const [T.value_words]keccak.Sha3Pair.Pair,
+            hash_pair: *const [tweak.address_words]keccak.Sha3Pair.Pair,
+            seed_scalar: *const [T.value_words]u64,
+            hash_scalar: *const [tweak.address_words]u64,
+            chain_word: keccak.Sha3Pair.Pair,
+            start: u32,
+            steps: u32,
+            val_pair: *[T.value_words]keccak.Sha3Pair.Pair,
+            val_scalar: *[T.value_words]u64,
+        ) void {
+            const used = T.value_words + tweak.address_words + T.value_words;
+            const chain_s = chain_word[0];
+            var step: u32 = start;
+            while (step < start + steps) : (step += 1) {
+                const hw = T.pairHashWord(step);
+                var f_in_p: [used]keccak.Sha3Pair.Pair = undefined;
+                var f_in_s: [used]u64 = undefined;
+                inline for (0..T.value_words) |index| {
+                    f_in_p[index] = seed_pair[index];
+                    f_in_s[index] = seed_scalar[index];
+                }
+                inline for (0..tweak.address_words - 1) |index| {
+                    f_in_p[T.value_words + index] = hash_pair[index];
+                    f_in_s[T.value_words + index] = hash_scalar[index];
+                }
+                f_in_p[T.value_words + 3] = chain_word | hw;
+                f_in_s[T.value_words + 3] = chain_s | hw[0];
+                inline for (0..T.value_words) |index| {
+                    f_in_p[T.value_words + tweak.address_words + index] = val_pair[index];
+                    f_in_s[T.value_words + tweak.address_words + index] = val_scalar[index];
+                }
+                const out_t = keccak.Sha3Triple.permuteSingleInline(used, T.value_words, &f_in_p, &f_in_s);
+                val_pair.* = out_t.pair;
+                val_scalar.* = out_t.scalar;
+            }
+            assert(step == start + steps);
+        }
+
         fn wotsLeavesPairs(context: *const Context, prf_base: *const T.AddressWords, hash_base: *const T.AddressWords, pk_address: *const T.AddressWords, valid: usize, capture: ?Capture, capture_lane: usize) Value {
             const used = T.value_words + tweak.address_words + T.value_words;
-            const active_pairs = (valid + 1) / 2;
             const seed_w: *const [T.value_words][lanes]u64 = @ptrCast(&context.seed);
             const sk_w: *const [T.value_words][lanes]u64 = @ptrCast(&context.sk_seed);
             const prf_w: *const [tweak.address_words][lanes]u64 = @ptrCast(prf_base);
             const hash_w: *const [tweak.address_words][lanes]u64 = @ptrCast(hash_base);
             const pk_w: *const [tweak.address_words][lanes]u64 = @ptrCast(pk_address);
             var out_w: [T.value_words][lanes]u64 = @splat(@splat(0));
-            for (0..active_pairs) |pair_index| {
-                const first = 2 * pair_index;
-                var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
-                var sk_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..T.value_words) |index| {
-                    seed_pair[index] = seed_w[index][first..][0..2].*;
-                    sk_pair[index] = sk_w[index][first..][0..2].*;
-                }
-                var prf_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
-                var hash_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
-                var pk_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..tweak.address_words) |index| {
-                    prf_pair[index] = prf_w[index][first..][0..2].*;
-                    hash_pair[index] = hash_w[index][first..][0..2].*;
-                    pk_pair[index] = pk_w[index][first..][0..2].*;
-                }
-                var pk_sponge = T.PairSponge.init(&seed_pair, &pk_pair);
-                const pair_captures = capture != null and capture_lane / 2 == pair_index;
-                const local_lane = capture_lane % 2;
-                for (0..len) |chain| {
-                    const chain_word = T.pairChainWord(@intCast(chain));
-                    var prf_in: [used]keccak.Sha3Pair.Pair = undefined;
-                    inline for (0..T.value_words) |index| prf_in[index] = seed_pair[index];
-                    inline for (0..tweak.address_words - 1) |index| prf_in[T.value_words + index] = prf_pair[index];
-                    prf_in[T.value_words + 3] = chain_word;
-                    inline for (0..T.value_words) |index| prf_in[T.value_words + tweak.address_words + index] = sk_pair[index];
-                    var val = @call(.never_inline, keccak.Sha3Pair.permuteSingle, .{ used, T.value_words, &prf_in });
-                    if (pair_captures) {
-                        const split = splitSteps(capture, chain);
-                        if (split > 0) @call(.never_inline, runPairChain, .{ &seed_pair, &hash_pair, chain_word, 0, split, &val });
-                        const target = capture.?;
-                        inline for (0..T.value_words) |index| {
-                            const pair_words: [2]u64 = val[index];
-                            std.mem.writeInt(u64, target.signature[chain][index * tweak.word_bytes ..][0..tweak.word_bytes], pair_words[local_lane], .little);
-                        }
-                        if (w - 1 - split > 0) @call(.never_inline, runPairChain, .{ &seed_pair, &hash_pair, chain_word, split, w - 1 - split, &val });
-                    } else {
-                        @call(.never_inline, runPairChain, .{ &seed_pair, &hash_pair, chain_word, 0, w - 1, &val });
+            var first: usize = 0;
+            while (first < valid) {
+                const rem = valid - first;
+                if (rem == 3 or rem >= 5) {
+                    var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var sk_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var seed_scalar: [T.value_words]u64 = undefined;
+                    var sk_scalar: [T.value_words]u64 = undefined;
+                    inline for (0..T.value_words) |index| {
+                        seed_pair[index] = seed_w[index][first..][0..2].*;
+                        sk_pair[index] = sk_w[index][first..][0..2].*;
+                        seed_scalar[index] = seed_w[index][first + 2];
+                        sk_scalar[index] = sk_w[index][first + 2];
                     }
-                    pk_sponge.absorbValue(&val);
+                    var prf_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var hash_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var pk_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var prf_scalar: [tweak.address_words]u64 = undefined;
+                    var hash_scalar: [tweak.address_words]u64 = undefined;
+                    var pk_scalar: [tweak.address_words]u64 = undefined;
+                    inline for (0..tweak.address_words) |index| {
+                        prf_pair[index] = prf_w[index][first..][0..2].*;
+                        hash_pair[index] = hash_w[index][first..][0..2].*;
+                        pk_pair[index] = pk_w[index][first..][0..2].*;
+                        prf_scalar[index] = prf_w[index][first + 2];
+                        hash_scalar[index] = hash_w[index][first + 2];
+                        pk_scalar[index] = pk_w[index][first + 2];
+                    }
+                    var pk_sponge = T.TripleSponge.init(&seed_pair, &pk_pair, &seed_scalar, &pk_scalar);
+                    const triple_captures = capture != null and capture_lane >= first and capture_lane < first + 3;
+                    const local_lane = capture_lane -% first;
+                    for (0..len) |chain| {
+                        const chain_word = T.pairChainWord(@intCast(chain));
+                        var prf_in_p: [used]keccak.Sha3Pair.Pair = undefined;
+                        var prf_in_s: [used]u64 = undefined;
+                        inline for (0..T.value_words) |index| {
+                            prf_in_p[index] = seed_pair[index];
+                            prf_in_s[index] = seed_scalar[index];
+                        }
+                        inline for (0..tweak.address_words - 1) |index| {
+                            prf_in_p[T.value_words + index] = prf_pair[index];
+                            prf_in_s[T.value_words + index] = prf_scalar[index];
+                        }
+                        prf_in_p[T.value_words + 3] = chain_word;
+                        prf_in_s[T.value_words + 3] = chain_word[0];
+                        inline for (0..T.value_words) |index| {
+                            prf_in_p[T.value_words + tweak.address_words + index] = sk_pair[index];
+                            prf_in_s[T.value_words + tweak.address_words + index] = sk_scalar[index];
+                        }
+                        var val = @call(.never_inline, keccak.Sha3Triple.permuteSingle, .{ used, T.value_words, &prf_in_p, &prf_in_s });
+                        if (triple_captures) {
+                            const split = splitSteps(capture, chain);
+                            if (split > 0) @call(.never_inline, runTripleChain, .{ &seed_pair, &hash_pair, &seed_scalar, &hash_scalar, chain_word, 0, split, &val.pair, &val.scalar });
+                            const target = capture.?;
+                            inline for (0..T.value_words) |index| {
+                                const w_val: u64 = if (local_lane == 2) val.scalar[index] else @as([2]u64, val.pair[index])[local_lane];
+                                std.mem.writeInt(u64, target.signature[chain][index * tweak.word_bytes ..][0..tweak.word_bytes], w_val, .little);
+                            }
+                            if (w - 1 - split > 0) @call(.never_inline, runTripleChain, .{ &seed_pair, &hash_pair, &seed_scalar, &hash_scalar, chain_word, split, w - 1 - split, &val.pair, &val.scalar });
+                        } else {
+                            @call(.never_inline, runTripleChain, .{ &seed_pair, &hash_pair, &seed_scalar, &hash_scalar, chain_word, 0, w - 1, &val.pair, &val.scalar });
+                        }
+                        pk_sponge.absorbValue(&val.pair, &val.scalar);
+                    }
+                    const pk_out = pk_sponge.finish();
+                    inline for (0..T.value_words) |index| {
+                        out_w[index][first..][0..2].* = pk_out.pair[index];
+                        out_w[index][first + 2] = pk_out.scalar[index];
+                    }
+                    first += 3;
+                } else {
+                    var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var sk_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..T.value_words) |index| {
+                        seed_pair[index] = if (rem == 1) .{ seed_w[index][first], 0 } else seed_w[index][first..][0..2].*;
+                        sk_pair[index] = if (rem == 1) .{ sk_w[index][first], 0 } else sk_w[index][first..][0..2].*;
+                    }
+                    var prf_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var hash_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var pk_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..tweak.address_words) |index| {
+                        prf_pair[index] = if (rem == 1) .{ prf_w[index][first], 0 } else prf_w[index][first..][0..2].*;
+                        hash_pair[index] = if (rem == 1) .{ hash_w[index][first], 0 } else hash_w[index][first..][0..2].*;
+                        pk_pair[index] = if (rem == 1) .{ pk_w[index][first], 0 } else pk_w[index][first..][0..2].*;
+                    }
+                    var pk_sponge = T.PairSponge.init(&seed_pair, &pk_pair);
+                    const pair_captures = capture != null and capture_lane >= first and capture_lane < first + 2;
+                    const local_lane = capture_lane -% first;
+                    for (0..len) |chain| {
+                        const chain_word = T.pairChainWord(@intCast(chain));
+                        var prf_in: [used]keccak.Sha3Pair.Pair = undefined;
+                        inline for (0..T.value_words) |index| prf_in[index] = seed_pair[index];
+                        inline for (0..tweak.address_words - 1) |index| prf_in[T.value_words + index] = prf_pair[index];
+                        prf_in[T.value_words + 3] = chain_word;
+                        inline for (0..T.value_words) |index| prf_in[T.value_words + tweak.address_words + index] = sk_pair[index];
+                        var val = @call(.never_inline, keccak.Sha3Pair.permuteSingle, .{ used, T.value_words, &prf_in });
+                        if (pair_captures) {
+                            const split = splitSteps(capture, chain);
+                            if (split > 0) @call(.never_inline, runPairChain, .{ &seed_pair, &hash_pair, chain_word, 0, split, &val });
+                            const target = capture.?;
+                            inline for (0..T.value_words) |index| {
+                                const pair_words: [2]u64 = val[index];
+                                std.mem.writeInt(u64, target.signature[chain][index * tweak.word_bytes ..][0..tweak.word_bytes], pair_words[local_lane], .little);
+                            }
+                            if (w - 1 - split > 0) @call(.never_inline, runPairChain, .{ &seed_pair, &hash_pair, chain_word, split, w - 1 - split, &val });
+                        } else {
+                            @call(.never_inline, runPairChain, .{ &seed_pair, &hash_pair, chain_word, 0, w - 1, &val });
+                        }
+                        pk_sponge.absorbValue(&val);
+                    }
+                    const pk_out = pk_sponge.finish();
+                    inline for (0..T.value_words) |index| {
+                        if (rem == 1) {
+                            out_w[index][first] = pk_out[index][0];
+                        } else {
+                            out_w[index][first..][0..2].* = pk_out[index];
+                        }
+                    }
+                    first += 2;
                 }
-                const pk_out = pk_sponge.finish();
-                inline for (0..T.value_words) |index| out_w[index][first..][0..2].* = pk_out[index];
             }
             var leaf: Value = undefined;
             inline for (0..T.value_words) |index| leaf[index] = out_w[index];
@@ -214,27 +329,109 @@ pub fn Trees(comptime p: Params, comptime lane_count: usize) type {
             return keccak.Sha3Pair.permuteSingleInline(used, T.value_words, &leaf_in);
         }
 
+        fn runForsTriple(
+            seed_pair: *const [T.value_words]keccak.Sha3Pair.Pair,
+            sk_pair: *const [T.value_words]keccak.Sha3Pair.Pair,
+            prf_adrs_p: *const [tweak.address_words]keccak.Sha3Pair.Pair,
+            leaf_type_p: keccak.Sha3Pair.Pair,
+            seed_scalar: *const [T.value_words]u64,
+            sk_scalar: *const [T.value_words]u64,
+            prf_adrs_s: *const [tweak.address_words]u64,
+            leaf_type_s: u64,
+        ) keccak.Sha3Triple.SingleOut(T.value_words) {
+            const used = T.value_words + tweak.address_words + T.value_words;
+            var prf_in_p: [used]keccak.Sha3Pair.Pair = undefined;
+            var prf_in_s: [used]u64 = undefined;
+            inline for (0..T.value_words) |index| {
+                prf_in_p[index] = seed_pair[index];
+                prf_in_s[index] = seed_scalar[index];
+            }
+            inline for (0..tweak.address_words) |index| {
+                prf_in_p[T.value_words + index] = prf_adrs_p[index];
+                prf_in_s[T.value_words + index] = prf_adrs_s[index];
+            }
+            inline for (0..T.value_words) |index| {
+                prf_in_p[T.value_words + tweak.address_words + index] = sk_pair[index];
+                prf_in_s[T.value_words + tweak.address_words + index] = sk_scalar[index];
+            }
+            const secret = keccak.Sha3Triple.permuteSingleInline(used, T.value_words, &prf_in_p, &prf_in_s);
+            var leaf_in_p: [used]keccak.Sha3Pair.Pair = undefined;
+            var leaf_in_s: [used]u64 = undefined;
+            inline for (0..T.value_words) |index| {
+                leaf_in_p[index] = seed_pair[index];
+                leaf_in_s[index] = seed_scalar[index];
+            }
+            leaf_in_p[T.value_words + 0] = prf_adrs_p[0];
+            leaf_in_p[T.value_words + 1] = prf_adrs_p[1];
+            leaf_in_p[T.value_words + 2] = leaf_type_p;
+            leaf_in_p[T.value_words + 3] = prf_adrs_p[3];
+            leaf_in_s[T.value_words + 0] = prf_adrs_s[0];
+            leaf_in_s[T.value_words + 1] = prf_adrs_s[1];
+            leaf_in_s[T.value_words + 2] = leaf_type_s;
+            leaf_in_s[T.value_words + 3] = prf_adrs_s[3];
+            inline for (0..T.value_words) |index| {
+                leaf_in_p[T.value_words + tweak.address_words + index] = secret.pair[index];
+                leaf_in_s[T.value_words + tweak.address_words + index] = secret.scalar[index];
+            }
+            return keccak.Sha3Triple.permuteSingleInline(used, T.value_words, &leaf_in_p, &leaf_in_s);
+        }
+
         fn forsLeavesPairs(context: *const Context, prf_address: *const T.AddressWords, leaf_type: T.Word, valid: usize) Value {
-            const active_pairs = (valid + 1) / 2;
             const seed_w: *const [T.value_words][lanes]u64 = @ptrCast(&context.seed);
             const sk_w: *const [T.value_words][lanes]u64 = @ptrCast(&context.sk_seed);
             const adrs_w: *const [tweak.address_words][lanes]u64 = @ptrCast(prf_address);
             const type_w: [lanes]u64 = leaf_type;
             var out_w: [T.value_words][lanes]u64 = @splat(@splat(0));
-            inline for (0..lanes / 2) |pair_index| {
-                if (pair_index >= active_pairs) break;
-                const first = 2 * pair_index;
-                var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
-                var sk_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..T.value_words) |index| {
-                    seed_pair[index] = seed_w[index][first..][0..2].*;
-                    sk_pair[index] = sk_w[index][first..][0..2].*;
+            var first: usize = 0;
+            while (first < valid) {
+                const rem = valid - first;
+                if (rem == 3 or rem >= 5) {
+                    var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var sk_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var seed_scalar: [T.value_words]u64 = undefined;
+                    var sk_scalar: [T.value_words]u64 = undefined;
+                    inline for (0..T.value_words) |index| {
+                        seed_pair[index] = seed_w[index][first..][0..2].*;
+                        sk_pair[index] = sk_w[index][first..][0..2].*;
+                        seed_scalar[index] = seed_w[index][first + 2];
+                        sk_scalar[index] = sk_w[index][first + 2];
+                    }
+                    var adrs_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var adrs_scalar: [tweak.address_words]u64 = undefined;
+                    inline for (0..tweak.address_words) |index| {
+                        adrs_pair[index] = adrs_w[index][first..][0..2].*;
+                        adrs_scalar[index] = adrs_w[index][first + 2];
+                    }
+                    const leaf_type_p: keccak.Sha3Pair.Pair = type_w[first..][0..2].*;
+                    const leaf_type_s: u64 = type_w[first + 2];
+                    const out_t = @call(.never_inline, runForsTriple, .{ &seed_pair, &sk_pair, &adrs_pair, leaf_type_p, &seed_scalar, &sk_scalar, &adrs_scalar, leaf_type_s });
+                    inline for (0..T.value_words) |index| {
+                        out_w[index][first..][0..2].* = out_t.pair[index];
+                        out_w[index][first + 2] = out_t.scalar[index];
+                    }
+                    first += 3;
+                } else {
+                    var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var sk_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..T.value_words) |index| {
+                        seed_pair[index] = if (rem == 1) .{ seed_w[index][first], 0 } else seed_w[index][first..][0..2].*;
+                        sk_pair[index] = if (rem == 1) .{ sk_w[index][first], 0 } else sk_w[index][first..][0..2].*;
+                    }
+                    var adrs_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..tweak.address_words) |index| {
+                        adrs_pair[index] = if (rem == 1) .{ adrs_w[index][first], 0 } else adrs_w[index][first..][0..2].*;
+                    }
+                    const leaf_type_word: keccak.Sha3Pair.Pair = if (rem == 1) .{ type_w[first], 0 } else type_w[first..][0..2].*;
+                    const pair_out = @call(.never_inline, runForsPair, .{ &seed_pair, &sk_pair, &adrs_pair, leaf_type_word });
+                    inline for (0..T.value_words) |index| {
+                        if (rem == 1) {
+                            out_w[index][first] = pair_out[index][0];
+                        } else {
+                            out_w[index][first..][0..2].* = pair_out[index];
+                        }
+                    }
+                    first += 2;
                 }
-                var adrs_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..tweak.address_words) |index| adrs_pair[index] = adrs_w[index][first..][0..2].*;
-                const leaf_type_word: keccak.Sha3Pair.Pair = type_w[first..][0..2].*;
-                const pair_out = @call(.never_inline, runForsPair, .{ &seed_pair, &sk_pair, &adrs_pair, leaf_type_word });
-                inline for (0..T.value_words) |index| out_w[index][first..][0..2].* = pair_out[index];
             }
             var leaf: Value = undefined;
             inline for (0..T.value_words) |index| leaf[index] = out_w[index];

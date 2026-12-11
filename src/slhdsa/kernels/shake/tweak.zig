@@ -172,20 +172,55 @@ pub fn Tweak(comptime lane_count: usize, comptime n: usize) type {
             const used = value_words + address_words + input_words;
             comptime assert(used < rate_words);
             if (Keccak.pairs_sha3) {
-                const active_pairs = (valid + 1) / 2;
                 const seed_w: *const [value_words][lanes]u64 = @ptrCast(seed);
                 const adrs_w: *const [address_words][lanes]u64 = @ptrCast(address);
                 const in_w: *const [input_words][lanes]u64 = @ptrCast(input);
                 var out_w: [value_words][lanes]u64 = @splat(@splat(0));
-                inline for (0..lanes / 2) |pair_index| {
-                    if (pair_index >= active_pairs) break;
-                    const first = 2 * pair_index;
-                    var pair_in: [used]keccak.Sha3Pair.Pair = undefined;
-                    inline for (0..value_words) |index| pair_in[index] = seed_w[index][first..][0..2].*;
-                    inline for (0..address_words) |index| pair_in[value_words + index] = adrs_w[index][first..][0..2].*;
-                    inline for (0..input_words) |index| pair_in[value_words + address_words + index] = in_w[index][first..][0..2].*;
-                    const pair_out = @call(.never_inline, keccak.Sha3Pair.permuteSingle, .{ used, value_words, &pair_in });
-                    inline for (0..value_words) |index| out_w[index][first..][0..2].* = pair_out[index];
+                var first: usize = 0;
+                while (first < valid) {
+                    const rem = valid - first;
+                    if (rem == 3 or rem >= 5) {
+                        var pair_in: [used]keccak.Sha3Pair.Pair = undefined;
+                        var scalar_in: [used]u64 = undefined;
+                        inline for (0..value_words) |index| {
+                            pair_in[index] = seed_w[index][first..][0..2].*;
+                            scalar_in[index] = seed_w[index][first + 2];
+                        }
+                        inline for (0..address_words) |index| {
+                            pair_in[value_words + index] = adrs_w[index][first..][0..2].*;
+                            scalar_in[value_words + index] = adrs_w[index][first + 2];
+                        }
+                        inline for (0..input_words) |index| {
+                            pair_in[value_words + address_words + index] = in_w[index][first..][0..2].*;
+                            scalar_in[value_words + address_words + index] = in_w[index][first + 2];
+                        }
+                        const out_t = @call(.never_inline, keccak.Sha3Triple.permuteSingle, .{ used, value_words, &pair_in, &scalar_in });
+                        inline for (0..value_words) |index| {
+                            out_w[index][first..][0..2].* = out_t.pair[index];
+                            out_w[index][first + 2] = out_t.scalar[index];
+                        }
+                        first += 3;
+                    } else {
+                        var pair_in: [used]keccak.Sha3Pair.Pair = undefined;
+                        inline for (0..value_words) |index| {
+                            pair_in[index] = if (rem == 1) .{ seed_w[index][first], 0 } else seed_w[index][first..][0..2].*;
+                        }
+                        inline for (0..address_words) |index| {
+                            pair_in[value_words + index] = if (rem == 1) .{ adrs_w[index][first], 0 } else adrs_w[index][first..][0..2].*;
+                        }
+                        inline for (0..input_words) |index| {
+                            pair_in[value_words + address_words + index] = if (rem == 1) .{ in_w[index][first], 0 } else in_w[index][first..][0..2].*;
+                        }
+                        const pair_out = @call(.never_inline, keccak.Sha3Pair.permuteSingle, .{ used, value_words, &pair_in });
+                        inline for (0..value_words) |index| {
+                            if (rem == 1) {
+                                out_w[index][first] = pair_out[index][0];
+                            } else {
+                                out_w[index][first..][0..2].* = pair_out[index];
+                            }
+                        }
+                        first += 2;
+                    }
                 }
                 var out: Value = undefined;
                 inline for (0..value_words) |index| out[index] = out_w[index];
@@ -295,6 +330,61 @@ pub fn Tweak(comptime lane_count: usize, comptime n: usize) type {
                 self.state[rate_words - 1] ^= @as(keccak.Sha3Pair.Pair, @splat(keccak.pad_last_lane));
                 @call(.never_inline, keccak.Sha3Pair.permuteRow0, .{ value_words, &self.state });
                 return self.state[0..value_words].*;
+            }
+        };
+
+        /// Streaming T_l absorber on one Sha3Triple (2 NEON + 1 scalar lane).
+        pub const TripleSponge = struct {
+            pair: keccak.Sha3Pair.Lanes,
+            scalar: keccak.State,
+            pos: usize,
+
+            pub fn init(
+                seed_pair: *const [value_words]keccak.Sha3Pair.Pair,
+                adrs_pair: *const [address_words]keccak.Sha3Pair.Pair,
+                seed_scalar: *const [value_words]u64,
+                adrs_scalar: *const [address_words]u64,
+            ) TripleSponge {
+                var pair: keccak.Sha3Pair.Lanes = @splat(@splat(0));
+                var scalar: keccak.State = @splat(0);
+                inline for (0..value_words) |index| {
+                    pair[index] = seed_pair[index];
+                    scalar[index] = seed_scalar[index];
+                }
+                inline for (0..address_words) |index| {
+                    pair[value_words + index] = adrs_pair[index];
+                    scalar[value_words + index] = adrs_scalar[index];
+                }
+                return .{ .pair = pair, .scalar = scalar, .pos = value_words + address_words };
+            }
+
+            pub fn absorbValue(
+                self: *TripleSponge,
+                val_pair: *const [value_words]keccak.Sha3Pair.Pair,
+                val_scalar: *const [value_words]u64,
+            ) void {
+                inline for (0..value_words) |index| {
+                    self.pair[self.pos] ^= val_pair[index];
+                    self.scalar[self.pos] ^= val_scalar[index];
+                    self.pos += 1;
+                    if (self.pos == rate_words) {
+                        @call(.never_inline, keccak.Sha3Triple.permute, .{ &self.pair, &self.scalar });
+                        self.pos = 0;
+                    }
+                }
+            }
+
+            pub fn finish(self: *TripleSponge) keccak.Sha3Triple.SingleOut(value_words) {
+                assert(self.pos < rate_words);
+                self.pair[self.pos] ^= @as(keccak.Sha3Pair.Pair, @splat(keccak.shake_domain_byte));
+                self.pair[rate_words - 1] ^= @as(keccak.Sha3Pair.Pair, @splat(keccak.pad_last_lane));
+                self.scalar[self.pos] ^= keccak.shake_domain_byte;
+                self.scalar[rate_words - 1] ^= keccak.pad_last_lane;
+                @call(.never_inline, keccak.Sha3Triple.permuteRow0, .{ value_words, &self.pair, &self.scalar });
+                return .{
+                    .pair = self.pair[0..value_words].*,
+                    .scalar = self.scalar[0..value_words].*,
+                };
             }
         };
 

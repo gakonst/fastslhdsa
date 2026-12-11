@@ -49,31 +49,96 @@ pub fn Chains(comptime lane_count: usize, comptime n: usize) type {
 
         fn chainPairs(seed: *const T.Seed, address: *const T.AddressWords, start: u32, steps: u32, value: *Value, valid: usize) void {
             const used = T.value_words + tweak.address_words + T.value_words;
-            const active_pairs = (valid + 1) / 2;
             const seed_w: *const [T.value_words][lanes]u64 = @ptrCast(seed);
             const adrs_w: *const [tweak.address_words][lanes]u64 = @ptrCast(address);
             const val_w: *[T.value_words][lanes]u64 = @ptrCast(value);
             const low_mask: keccak.Sha3Pair.Pair = @splat(0xffff_ffff);
-            for (0..active_pairs) |pair_index| {
-                const first = 2 * pair_index;
-                var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..T.value_words) |index| seed_pair[index] = seed_w[index][first..][0..2].*;
-                var adrs_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..tweak.address_words) |index| adrs_pair[index] = adrs_w[index][first..][0..2].*;
-                const adrs3_low = adrs_pair[3] & low_mask;
-                var val_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
-                inline for (0..T.value_words) |index| val_pair[index] = val_w[index][first..][0..2].*;
-                var hash_index = start;
-                while (hash_index < start + steps) : (hash_index += 1) {
-                    var pair_in: [used]keccak.Sha3Pair.Pair = undefined;
-                    inline for (0..T.value_words) |index| pair_in[index] = seed_pair[index];
-                    inline for (0..tweak.address_words - 1) |index| pair_in[T.value_words + index] = adrs_pair[index];
-                    pair_in[T.value_words + 3] = adrs3_low | T.pairHashWord(hash_index);
-                    inline for (0..T.value_words) |index| pair_in[T.value_words + tweak.address_words + index] = val_pair[index];
-                    val_pair = keccak.Sha3Pair.permuteSingleInline(used, T.value_words, &pair_in);
+            var first: usize = 0;
+            while (first < valid) {
+                const rem = valid - first;
+                if (rem == 3 or rem >= 5) {
+                    var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var seed_scalar: [T.value_words]u64 = undefined;
+                    inline for (0..T.value_words) |index| {
+                        seed_pair[index] = seed_w[index][first..][0..2].*;
+                        seed_scalar[index] = seed_w[index][first + 2];
+                    }
+                    var adrs_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    var adrs_scalar: [tweak.address_words]u64 = undefined;
+                    inline for (0..tweak.address_words) |index| {
+                        adrs_pair[index] = adrs_w[index][first..][0..2].*;
+                        adrs_scalar[index] = adrs_w[index][first + 2];
+                    }
+                    const adrs3_low = adrs_pair[3] & low_mask;
+                    const adrs3_low_s = adrs_scalar[3] & 0xffff_ffff;
+                    var val_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    var val_scalar: [T.value_words]u64 = undefined;
+                    inline for (0..T.value_words) |index| {
+                        val_pair[index] = val_w[index][first..][0..2].*;
+                        val_scalar[index] = val_w[index][first + 2];
+                    }
+                    var hash_index = start;
+                    while (hash_index < start + steps) : (hash_index += 1) {
+                        const hw = T.pairHashWord(hash_index);
+                        var pair_in: [used]keccak.Sha3Pair.Pair = undefined;
+                        var scalar_in: [used]u64 = undefined;
+                        inline for (0..T.value_words) |index| {
+                            pair_in[index] = seed_pair[index];
+                            scalar_in[index] = seed_scalar[index];
+                        }
+                        inline for (0..tweak.address_words - 1) |index| {
+                            pair_in[T.value_words + index] = adrs_pair[index];
+                            scalar_in[T.value_words + index] = adrs_scalar[index];
+                        }
+                        pair_in[T.value_words + 3] = adrs3_low | hw;
+                        scalar_in[T.value_words + 3] = adrs3_low_s | hw[0];
+                        inline for (0..T.value_words) |index| {
+                            pair_in[T.value_words + tweak.address_words + index] = val_pair[index];
+                            scalar_in[T.value_words + tweak.address_words + index] = val_scalar[index];
+                        }
+                        const out_t = keccak.Sha3Triple.permuteSingleInline(used, T.value_words, &pair_in, &scalar_in);
+                        val_pair = out_t.pair;
+                        val_scalar = out_t.scalar;
+                    }
+                    assert(hash_index == start + steps);
+                    inline for (0..T.value_words) |index| {
+                        val_w[index][first..][0..2].* = val_pair[index];
+                        val_w[index][first + 2] = val_scalar[index];
+                    }
+                    first += 3;
+                } else {
+                    var seed_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..T.value_words) |index| {
+                        seed_pair[index] = if (rem == 1) .{ seed_w[index][first], 0 } else seed_w[index][first..][0..2].*;
+                    }
+                    var adrs_pair: [tweak.address_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..tweak.address_words) |index| {
+                        adrs_pair[index] = if (rem == 1) .{ adrs_w[index][first], 0 } else adrs_w[index][first..][0..2].*;
+                    }
+                    const adrs3_low = adrs_pair[3] & low_mask;
+                    var val_pair: [T.value_words]keccak.Sha3Pair.Pair = undefined;
+                    inline for (0..T.value_words) |index| {
+                        val_pair[index] = if (rem == 1) .{ val_w[index][first], 0 } else val_w[index][first..][0..2].*;
+                    }
+                    var hash_index = start;
+                    while (hash_index < start + steps) : (hash_index += 1) {
+                        var pair_in: [used]keccak.Sha3Pair.Pair = undefined;
+                        inline for (0..T.value_words) |index| pair_in[index] = seed_pair[index];
+                        inline for (0..tweak.address_words - 1) |index| pair_in[T.value_words + index] = adrs_pair[index];
+                        pair_in[T.value_words + 3] = adrs3_low | T.pairHashWord(hash_index);
+                        inline for (0..T.value_words) |index| pair_in[T.value_words + tweak.address_words + index] = val_pair[index];
+                        val_pair = keccak.Sha3Pair.permuteSingleInline(used, T.value_words, &pair_in);
+                    }
+                    assert(hash_index == start + steps);
+                    inline for (0..T.value_words) |index| {
+                        if (rem == 1) {
+                            val_w[index][first] = val_pair[index][0];
+                        } else {
+                            val_w[index][first..][0..2].* = val_pair[index];
+                        }
+                    }
+                    first += 2;
                 }
-                assert(hash_index == start + steps);
-                inline for (0..T.value_words) |index| val_w[index][first..][0..2].* = val_pair[index];
             }
         }
     };

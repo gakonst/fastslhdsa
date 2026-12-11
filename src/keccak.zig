@@ -518,6 +518,186 @@ pub const Sha3Pair = struct {
     }
 };
 
+/// Keccak-f[1600] on three states at once on Apple Silicon FEAT_SHA3: two states in NEON
+/// vectors (Sha3Pair, 25 of 32 vector registers) interleaved round-by-round with one scalar
+/// state in general registers (25 of 29 GPRs), saturating both vector SHA3 and integer ALU
+/// pipelines without spilling either register file.
+pub const Sha3Triple = struct {
+    inline fn round(pair: *Sha3Pair.Lanes, scalar: *State, round_constant: u64) void {
+        @setEvalBranchQuota(unroll_branch_quota);
+        var c: [row_lanes]Sha3Pair.Pair = undefined;
+        inline for (0..row_lanes) |x| {
+            c[x] = Sha3Pair.eor3(pair[x], pair[x + 5], Sha3Pair.eor3(pair[x + 10], pair[x + 15], pair[x + 20]));
+        }
+        var sc: [row_lanes]u64 = undefined;
+        inline for (0..row_lanes) |x| {
+            sc[x] = scalar[x] ^ scalar[x + 5] ^ scalar[x + 10] ^ scalar[x + 15] ^ scalar[x + 20];
+        }
+        var d: [row_lanes]Sha3Pair.Pair = undefined;
+        inline for (0..row_lanes) |x| {
+            d[x] = Sha3Pair.rax1(c[(x + 4) % row_lanes], c[(x + 1) % row_lanes]);
+        }
+        var sd: [row_lanes]u64 = undefined;
+        inline for (0..row_lanes) |x| {
+            sd[x] = sc[(x + 4) % row_lanes] ^ std.math.rotl(u64, sc[(x + 1) % row_lanes], 1);
+        }
+
+        const t = Sha3Pair.xar(pair[1], d[1], 1);
+        pair[0] ^= d[0];
+        pair[1] = Sha3Pair.xar(pair[6], d[1], 44);
+        pair[6] = Sha3Pair.xar(pair[9], d[4], 20);
+        pair[9] = Sha3Pair.xar(pair[22], d[2], 61);
+        pair[22] = Sha3Pair.xar(pair[14], d[4], 39);
+        pair[14] = Sha3Pair.xar(pair[20], d[0], 18);
+        pair[20] = Sha3Pair.xar(pair[2], d[2], 62);
+        pair[2] = Sha3Pair.xar(pair[12], d[2], 43);
+        pair[12] = Sha3Pair.xar(pair[13], d[3], 25);
+        pair[13] = Sha3Pair.xar(pair[19], d[4], 8);
+        pair[19] = Sha3Pair.xar(pair[23], d[3], 56);
+        pair[23] = Sha3Pair.xar(pair[15], d[0], 41);
+        pair[15] = Sha3Pair.xar(pair[4], d[4], 27);
+        pair[4] = Sha3Pair.xar(pair[24], d[4], 14);
+        pair[24] = Sha3Pair.xar(pair[21], d[1], 2);
+        pair[21] = Sha3Pair.xar(pair[8], d[3], 55);
+        pair[8] = Sha3Pair.xar(pair[16], d[1], 45);
+        pair[16] = Sha3Pair.xar(pair[5], d[0], 36);
+        pair[5] = Sha3Pair.xar(pair[3], d[3], 28);
+        pair[3] = Sha3Pair.xar(pair[18], d[3], 21);
+        pair[18] = Sha3Pair.xar(pair[17], d[2], 15);
+        pair[17] = Sha3Pair.xar(pair[11], d[1], 10);
+        pair[11] = Sha3Pair.xar(pair[7], d[2], 6);
+        pair[7] = Sha3Pair.xar(pair[10], d[0], 3);
+        pair[10] = t;
+
+        const st = std.math.rotl(u64, scalar[1] ^ sd[1], 1);
+        scalar[0] ^= sd[0];
+        scalar[1] = std.math.rotl(u64, scalar[6] ^ sd[1], 44);
+        scalar[6] = std.math.rotl(u64, scalar[9] ^ sd[4], 20);
+        scalar[9] = std.math.rotl(u64, scalar[22] ^ sd[2], 61);
+        scalar[22] = std.math.rotl(u64, scalar[14] ^ sd[4], 39);
+        scalar[14] = std.math.rotl(u64, scalar[20] ^ sd[0], 18);
+        scalar[20] = std.math.rotl(u64, scalar[2] ^ sd[2], 62);
+        scalar[2] = std.math.rotl(u64, scalar[12] ^ sd[2], 43);
+        scalar[12] = std.math.rotl(u64, scalar[13] ^ sd[3], 25);
+        scalar[13] = std.math.rotl(u64, scalar[19] ^ sd[4], 8);
+        scalar[19] = std.math.rotl(u64, scalar[23] ^ sd[3], 56);
+        scalar[23] = std.math.rotl(u64, scalar[15] ^ sd[0], 41);
+        scalar[15] = std.math.rotl(u64, scalar[4] ^ sd[4], 27);
+        scalar[4] = std.math.rotl(u64, scalar[24] ^ sd[4], 14);
+        scalar[24] = std.math.rotl(u64, scalar[21] ^ sd[1], 2);
+        scalar[21] = std.math.rotl(u64, scalar[8] ^ sd[3], 55);
+        scalar[8] = std.math.rotl(u64, scalar[16] ^ sd[1], 45);
+        scalar[16] = std.math.rotl(u64, scalar[5] ^ sd[0], 36);
+        scalar[5] = std.math.rotl(u64, scalar[3] ^ sd[3], 28);
+        scalar[3] = std.math.rotl(u64, scalar[18] ^ sd[3], 21);
+        scalar[18] = std.math.rotl(u64, scalar[17] ^ sd[2], 15);
+        scalar[17] = std.math.rotl(u64, scalar[11] ^ sd[1], 10);
+        scalar[11] = std.math.rotl(u64, scalar[7] ^ sd[2], 6);
+        scalar[7] = std.math.rotl(u64, scalar[10] ^ sd[0], 3);
+        scalar[10] = st;
+
+        const rc: Sha3Pair.Pair = @splat(round_constant);
+        inline for (0..row_lanes) |y| {
+            const row = row_lanes * y;
+            const b0 = pair[row];
+            const b1 = pair[row + 1];
+            const b2 = pair[row + 2];
+            const b3 = pair[row + 3];
+            const b4 = pair[row + 4];
+            pair[row] = Sha3Pair.bcax(b0, b2, b1);
+            if (y == 0) pair[0] ^= rc;
+            pair[row + 1] = Sha3Pair.bcax(b1, b3, b2);
+            pair[row + 2] = Sha3Pair.bcax(b2, b4, b3);
+            pair[row + 3] = Sha3Pair.bcax(b3, b0, b4);
+            pair[row + 4] = Sha3Pair.bcax(b4, b1, b0);
+
+            const sb0 = scalar[row];
+            const sb1 = scalar[row + 1];
+            const sb2 = scalar[row + 2];
+            const sb3 = scalar[row + 3];
+            const sb4 = scalar[row + 4];
+            scalar[row] = sb0 ^ (~sb1 & sb2);
+            if (y == 0) scalar[0] ^= round_constant;
+            scalar[row + 1] = sb1 ^ (~sb2 & sb3);
+            scalar[row + 2] = sb2 ^ (~sb3 & sb4);
+            scalar[row + 3] = sb3 ^ (~sb4 & sb0);
+            scalar[row + 4] = sb4 ^ (~sb0 & sb1);
+        }
+    }
+
+    inline fn roundFinalRow0(comptime out_words: usize, pair: *Sha3Pair.Lanes, scalar: *State, round_constant: u64) void {
+        Sha3Pair.roundFinalRow0(out_words, pair, round_constant);
+        Scalar.roundFinalRow0(out_words, scalar, round_constant);
+    }
+
+    inline fn round0Sparse(
+        comptime used_lanes: usize,
+        pair_in: *const [used_lanes]Sha3Pair.Pair,
+        scalar_in: *const [used_lanes]u64,
+        pair: *Sha3Pair.Lanes,
+        scalar: *State,
+    ) void {
+        Sha3Pair.round0Sparse(used_lanes, pair_in, pair);
+        scalar.* = @splat(0);
+        inline for (0..used_lanes) |idx| scalar[idx] = scalar_in[idx];
+        scalar[used_lanes] ^= shake_domain_byte;
+        scalar[shake256_rate_lanes - 1] ^= pad_last_lane;
+        Scalar.round(scalar, round_constants[0]);
+    }
+
+    pub fn permute(pair: *Sha3Pair.Lanes, scalar: *State) void {
+        var p = pair.*;
+        var s = scalar.*;
+        for (round_constants) |round_constant| round(&p, &s, round_constant);
+        pair.* = p;
+        scalar.* = s;
+    }
+
+    pub fn permuteRow0(comptime out_words: usize, pair: *Sha3Pair.Lanes, scalar: *State) void {
+        var p = pair.*;
+        var s = scalar.*;
+        for (round_constants[0 .. rounds - 1]) |round_constant| round(&p, &s, round_constant);
+        roundFinalRow0(out_words, &p, &s, round_constants[rounds - 1]);
+        inline for (0..out_words) |index| {
+            pair[index] = p[index];
+            scalar[index] = s[index];
+        }
+    }
+
+    pub fn SingleOut(comptime out_words: usize) type {
+        return struct {
+            pair: [out_words]Sha3Pair.Pair,
+            scalar: [out_words]u64,
+        };
+    }
+
+    pub inline fn permuteSingleInline(
+        comptime used_lanes: usize,
+        comptime out_words: usize,
+        pair_in: *const [used_lanes]Sha3Pair.Pair,
+        scalar_in: *const [used_lanes]u64,
+    ) SingleOut(out_words) {
+        var p: Sha3Pair.Lanes = undefined;
+        var s: State = undefined;
+        round0Sparse(used_lanes, pair_in, scalar_in, &p, &s);
+        for (round_constants[1 .. rounds - 1]) |round_constant| round(&p, &s, round_constant);
+        roundFinalRow0(out_words, &p, &s, round_constants[rounds - 1]);
+        return .{
+            .pair = p[0..out_words].*,
+            .scalar = s[0..out_words].*,
+        };
+    }
+
+    pub fn permuteSingle(
+        comptime used_lanes: usize,
+        comptime out_words: usize,
+        pair_in: *const [used_lanes]Sha3Pair.Pair,
+        scalar_in: *const [used_lanes]u64,
+    ) SingleOut(out_words) {
+        return permuteSingleInline(used_lanes, out_words, pair_in, scalar_in);
+    }
+};
+
 /// Single-state Keccak-f[1600] on Apple Silicon FEAT_SHA3: each word duplicated into a
 /// Sha3Pair vector, all 25 kept live across consecutive SHAKE256 rate blocks. Per permutation
 /// on M1 Max, 159 to 165 ns against 188 to 196 for the same round in plain vector operations
@@ -795,42 +975,111 @@ pub fn Multi(comptime lane_count: usize) type {
             }
         }
 
-        /// The states two at a time, each pair alone in the vector registers through all 24
-        /// rounds (Sha3Pair). Per permutation and state on M1 Max, 77 to 79 ns against 85 for
-        /// three pairs interleaved with two scalar states, 83 for the pair round in plain vector
-        /// operations and 132 for NeonScalar.
+        /// Groups of three via Sha3Triple (one NEON FEAT_SHA3 pair + one scalar GPR state) when
+        /// rem == 3 or rem >= 5, with Sha3Pair for the 1..4-state tail (e.g. 8 -> 3+3+2).
         fn permutePairs(states: *States) void {
             const words: *[state_lanes][lane_count]u64 = @ptrCast(states);
-            inline for (0..lane_count / 2) |pair_index| {
-                const first = 2 * pair_index;
-                var pair: Sha3Pair.Lanes = undefined;
-                inline for (0..state_lanes) |index| pair[index] = words[index][first..][0..2].*;
-                Sha3Pair.permute(&pair);
-                inline for (0..state_lanes) |index| words[index][first..][0..2].* = pair[index];
+            comptime var first: usize = 0;
+            inline while (first < lane_count) {
+                const rem = lane_count - first;
+                if (rem == 3 or rem >= 5) {
+                    var pair: Sha3Pair.Lanes = undefined;
+                    var scalar: State = undefined;
+                    inline for (0..state_lanes) |index| {
+                        pair[index] = words[index][first..][0..2].*;
+                        scalar[index] = words[index][first + 2];
+                    }
+                    Sha3Triple.permute(&pair, &scalar);
+                    inline for (0..state_lanes) |index| {
+                        words[index][first..][0..2].* = pair[index];
+                        words[index][first + 2] = scalar[index];
+                    }
+                    first += 3;
+                } else {
+                    var pair: Sha3Pair.Lanes = undefined;
+                    inline for (0..state_lanes) |index| pair[index] = words[index][first..][0..2].*;
+                    Sha3Pair.permute(&pair);
+                    inline for (0..state_lanes) |index| words[index][first..][0..2].* = pair[index];
+                    first += 2;
+                }
             }
         }
 
         fn permutePairsValid(states: *States, valid: usize) void {
             const words: *[state_lanes][lane_count]u64 = @ptrCast(states);
-            const active_pairs = (valid + 1) / 2;
-            for (0..active_pairs) |pair_index| {
-                const first = 2 * pair_index;
-                var pair: Sha3Pair.Lanes = undefined;
-                inline for (0..state_lanes) |index| pair[index] = words[index][first..][0..2].*;
-                @call(.never_inline, Sha3Pair.permute, .{&pair});
-                inline for (0..state_lanes) |index| words[index][first..][0..2].* = pair[index];
+            var first: usize = 0;
+            while (first < valid) {
+                const rem = valid - first;
+                if (rem == 3 or rem >= 5) {
+                    var pair: Sha3Pair.Lanes = undefined;
+                    var scalar: State = undefined;
+                    inline for (0..state_lanes) |index| {
+                        pair[index] = words[index][first..][0..2].*;
+                        scalar[index] = words[index][first + 2];
+                    }
+                    @call(.never_inline, Sha3Triple.permute, .{ &pair, &scalar });
+                    inline for (0..state_lanes) |index| {
+                        words[index][first..][0..2].* = pair[index];
+                        words[index][first + 2] = scalar[index];
+                    }
+                    first += 3;
+                } else {
+                    var pair: Sha3Pair.Lanes = undefined;
+                    inline for (0..state_lanes) |index| {
+                        pair[index] = if (rem == 1)
+                            .{ words[index][first], 0 }
+                        else
+                            words[index][first..][0..2].*;
+                    }
+                    @call(.never_inline, Sha3Pair.permute, .{&pair});
+                    inline for (0..state_lanes) |index| {
+                        if (rem == 1) {
+                            words[index][first] = pair[index][0];
+                        } else {
+                            words[index][first..][0..2].* = pair[index];
+                        }
+                    }
+                    first += 2;
+                }
             }
         }
 
         fn permutePairsRow0Valid(comptime out_words: usize, states: *States, valid: usize) void {
             const words: *[state_lanes][lane_count]u64 = @ptrCast(states);
-            const active_pairs = (valid + 1) / 2;
-            for (0..active_pairs) |pair_index| {
-                const first = 2 * pair_index;
-                var pair: Sha3Pair.Lanes = undefined;
-                inline for (0..state_lanes) |index| pair[index] = words[index][first..][0..2].*;
-                @call(.never_inline, Sha3Pair.permuteRow0, .{ out_words, &pair });
-                inline for (0..out_words) |index| words[index][first..][0..2].* = pair[index];
+            var first: usize = 0;
+            while (first < valid) {
+                const rem = valid - first;
+                if (rem == 3 or rem >= 5) {
+                    var pair: Sha3Pair.Lanes = undefined;
+                    var scalar: State = undefined;
+                    inline for (0..state_lanes) |index| {
+                        pair[index] = words[index][first..][0..2].*;
+                        scalar[index] = words[index][first + 2];
+                    }
+                    @call(.never_inline, Sha3Triple.permuteRow0, .{ out_words, &pair, &scalar });
+                    inline for (0..out_words) |index| {
+                        words[index][first..][0..2].* = pair[index];
+                        words[index][first + 2] = scalar[index];
+                    }
+                    first += 3;
+                } else {
+                    var pair: Sha3Pair.Lanes = undefined;
+                    inline for (0..state_lanes) |index| {
+                        pair[index] = if (rem == 1)
+                            .{ words[index][first], 0 }
+                        else
+                            words[index][first..][0..2].*;
+                    }
+                    @call(.never_inline, Sha3Pair.permuteRow0, .{ out_words, &pair });
+                    inline for (0..out_words) |index| {
+                        if (rem == 1) {
+                            words[index][first] = pair[index][0];
+                        } else {
+                            words[index][first..][0..2].* = pair[index];
+                        }
+                    }
+                    first += 2;
+                }
             }
         }
 
@@ -1059,6 +1308,47 @@ test "Sha3Single and Sha3Pair equal std's Keccak-f[1600]" {
                 const expected = stdPermute(&inputs[which]);
                 for (0..out_words) |idx| try testing.expectEqual(expected[idx], out[idx][which]);
             }
+        }
+    }
+    for (0..16) |_| {
+        const inputs = [3]State{ randomState(random), randomState(random), randomState(random) };
+        var pair: Sha3Pair.Lanes = undefined;
+        var scalar: State = inputs[2];
+        for (0..state_lanes) |index| pair[index] = .{ inputs[0][index], inputs[1][index] };
+        Sha3Triple.permute(&pair, &scalar);
+        inline for (0..2) |which| {
+            var output: State = undefined;
+            for (0..state_lanes) |index| output[index] = pair[index][which];
+            try testing.expectEqualSlices(u64, &stdPermute(&inputs[which]), &output);
+        }
+        try testing.expectEqualSlices(u64, &stdPermute(&inputs[2]), &scalar);
+    }
+    inline for (.{ 8, 10, 12, 13, 16 }) |used_lanes| {
+        inline for (.{ 2, 3, 4 }) |out_words| {
+            var inputs: [3]State = .{ @splat(0), @splat(0), @splat(0) };
+            var pair_in: [used_lanes]Sha3Pair.Pair = undefined;
+            var scalar_in: [used_lanes]u64 = undefined;
+            for (0..used_lanes) |idx| {
+                const a = random.int(u64);
+                const b = random.int(u64);
+                const c = random.int(u64);
+                inputs[0][idx] = a;
+                inputs[1][idx] = b;
+                inputs[2][idx] = c;
+                pair_in[idx] = .{ a, b };
+                scalar_in[idx] = c;
+            }
+            inline for (0..3) |which| {
+                inputs[which][used_lanes] ^= shake_domain_byte;
+                inputs[which][shake256_rate_lanes - 1] ^= pad_last_lane;
+            }
+            const out = Sha3Triple.permuteSingle(used_lanes, out_words, &pair_in, &scalar_in);
+            inline for (0..2) |which| {
+                const expected = stdPermute(&inputs[which]);
+                for (0..out_words) |idx| try testing.expectEqual(expected[idx], out.pair[idx][which]);
+            }
+            const expected_s = stdPermute(&inputs[2]);
+            for (0..out_words) |idx| try testing.expectEqual(expected_s[idx], out.scalar[idx]);
         }
     }
 }
